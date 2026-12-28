@@ -1,0 +1,47 @@
+name: Generate Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: 'Prompt de génération'
+        required: true
+        type: string
+      mode:
+        description: 'text-to-image ou image-to-image'
+        required: false
+        type: string
+      image_count:
+        description: 'Nombre d’images'
+        required: false
+        type: string
+      total_size_mb:
+        description: 'Taille totale en Mo'
+        required: false
+        type: string
+      lock_product_and_avatar:
+        description: 'Verrouillage produit/avatar'
+        required: false
+        type: string
+      denoising_strength:
+        description: 'Force de débruitage'
+        required: false
+        type: string
+      image_urls:
+        description: 'JSON des URLs'
+        required: false
+        type: string
+      images_json:
+        description: 'Métadonnées JSON'
+        required: false
+        type: string
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Vérifier les paramètres reçus
+        run: |
+          echo "mode=${{ inputs.mode }} count=${{ inputs.image_count }} size=${{ inputs.total_size_mb }} Mo"
+          echo "prompt=${{ inputs.prompt }}"
