@@ -1,0 +1,83 @@
+name: gpu-worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Identifiant de la tâche"
+        required: true
+        type: string
+      data_ref:
+        description: "Nom du scénario dans elyweiss/weiss-ai-private (sans .json)"
+        required: true
+        type: string
+
+concurrency:
+  group: gpu-worker-queue
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  execute:
+    runs-on: [self-hosted, gpu]
+    timeout-minutes: 30
+    steps:
+      - name: Checkout public repo
+        uses: actions/checkout@v4
+
+      - name: Validate parameters
+        shell: bash
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          DATA_REF: ${{ inputs.data_ref }}
+        run: |
+          set -euo pipefail
+          [[ "$JOB_ID" =~ ^[a-zA-Z0-9_-]{8,64}$ ]]
+          [[ "$DATA_REF" =~ ^[a-zA-Z0-9._/-]{1,160}$ ]]
+          [[ "$DATA_REF" != *".."* ]]
+
+      - name: Fetch private scenario
+        env:
+          PRIVATE_REPO_PAT: ${{ secrets.PRIVATE_REPO_PAT }}
+          DATA_REF: ${{ inputs.data_ref }}
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p "work/${JOB_ID}"
+          curl -fsSL \
+            -H "Authorization: Bearer ${PRIVATE_REPO_PAT}" \
+            -H "Accept: application/vnd.github.v3.raw" \
+            "https://api.github.com/repos/elyweiss/weiss-ai-private/contents/scenarios/${DATA_REF}.json" \
+            -o "work/${JOB_ID}/payload.json"
+
+      - name: Run local AI engine
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          HF_HOME: /opt/hf-cache
+          MODELS_DIR: /opt/models
+        run: |
+          set -euo pipefail
+          /opt/venv-worker/bin/python3 scripts/run_worker.py \
+            --job-id "$JOB_ID" \
+            --payload "work/${JOB_ID}/payload.json" \
+            --out-dir "out/${JOB_ID}"
+
+      - name: Upload result artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: output-${{ inputs.job_id }}
+          path: out/${{ inputs.job_id }}/*.png
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Cleanup workspace
+        if: always()
+        shell: bash
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          rm -rf "work/${JOB_ID}" "out/${JOB_ID}"
