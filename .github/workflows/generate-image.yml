@@ -68,9 +68,6 @@ jobs:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
     steps:
-      - name: Checkout du depot
-        uses: actions/checkout@v4
-
       - name: Preparer l environnement Python & Pillow
         uses: actions/setup-python@v5
         with:
