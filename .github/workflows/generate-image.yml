@@ -4,44 +4,353 @@ on:
   workflow_dispatch:
     inputs:
       prompt:
-        description: 'Prompt de génération'
+        description: 'Prompt principal (formulaire ou vocal)'
         required: true
         type: string
       mode:
         description: 'text-to-image ou image-to-image'
         required: false
+        default: 'text-to-image'
         type: string
       image_count:
-        description: 'Nombre d’images'
+        description: 'Nombre d images sources'
         required: false
+        default: '0'
         type: string
       total_size_mb:
         description: 'Taille totale en Mo'
         required: false
+        default: '0'
         type: string
       lock_product_and_avatar:
-        description: 'Verrouillage produit/avatar'
+        description: 'Verrouiller produit et visage/avatar (true/false)'
         required: false
+        default: 'false'
         type: string
       denoising_strength:
-        description: 'Force de débruitage'
+        description: 'Force de debruitage (0.1 a 0.9)'
         required: false
+        default: '0.65'
+        type: string
+      aspect_ratio:
+        description: 'Format cible (1:1, 4:5, 9:16, 16:9)'
+        required: false
+        default: '1:1'
+        type: string
+      style_preset:
+        description: 'Style narratif / studio (editorial, studio, cinematic, clean)'
+        required: false
+        default: 'studio'
         type: string
       image_urls:
-        description: 'JSON des URLs'
+        description: 'JSON array des URLs images sources'
         required: false
+        default: '[]'
         type: string
       images_json:
-        description: 'Métadonnées JSON'
+        description: 'JSON des metadonnees images (role, name, type)'
         required: false
+        default: '[]'
         type: string
 
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: generate-image-${{ github.run_id }}
+  cancel-in-progress: false
+
 jobs:
-  prepare:
+  generate:
     runs-on: ubuntu-latest
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Vérifier les paramètres reçus
+      - name: Checkout du depot
+        uses: actions/checkout@v4
+
+      - name: Preparer l environnement Python & Pillow
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Installer Pillow et requests
+        run: pip install --quiet pillow requests
+
+      - name: Normaliser les entrees et telecharger les images sources
+        id: prep
+        shell: bash
+        env:
+          INPUT_PROMPT: ${{ inputs.prompt }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_IMAGE_COUNT: ${{ inputs.image_count }}
+          INPUT_TOTAL_SIZE_MB: ${{ inputs.total_size_mb }}
+          INPUT_LOCK: ${{ inputs.lock_product_and_avatar }}
+          INPUT_DENOISE: ${{ inputs.denoising_strength }}
+          INPUT_ASPECT: ${{ inputs.aspect_ratio }}
+          INPUT_STYLE: ${{ inputs.style_preset }}
+          INPUT_IMAGE_URLS: ${{ inputs.image_urls }}
+          INPUT_IMAGES_JSON: ${{ inputs.images_json }}
         run: |
-          echo "mode=${{ inputs.mode }} count=${{ inputs.image_count }} size=${{ inputs.total_size_mb }} Mo"
-          echo "prompt=${{ inputs.prompt }}"
+          mkdir -p inputs_ref outputs work
+          python3 - <<'EOF'
+          import json, os, re, urllib.request
+
+          def parse_bool(v):
+              return str(v).strip().lower() in ("1", "true", "yes", "on")
+
+          def clamp_float(v, default, lo, hi):
+              try:
+                  x = float(str(v).replace(",", "."))
+                  return max(lo, min(hi, x))
+              except Exception:
+                  return default
+
+          prompt = (os.environ.get("INPUT_PROMPT") or "").strip()
+          raw_urls = (os.environ.get("INPUT_IMAGE_URLS") or "[]").strip()
+          raw_meta = (os.environ.get("INPUT_IMAGES_JSON") or "[]").strip()
+
+          try:
+              urls = json.loads(raw_urls) if raw_urls else []
+              if not isinstance(urls, list):
+                  urls = []
+          except Exception:
+              urls = []
+
+          try:
+              meta = json.loads(raw_meta) if raw_meta else []
+              if not isinstance(meta, list):
+                  meta = []
+          except Exception:
+              meta = []
+
+          lock_flag = parse_bool(os.environ.get("INPUT_LOCK"))
+          denoise = clamp_float(os.environ.get("INPUT_DENOISE"), 0.65, 0.1, 0.9)
+          mode = (os.environ.get("INPUT_MODE") or "").strip().lower()
+          if mode not in ("text-to-image", "image-to-image"):
+              mode = "image-to-image" if len(urls) > 0 else "text-to-image"
+
+          aspect = (os.environ.get("INPUT_ASPECT") or "1:1").strip()
+          style = (os.environ.get("INPUT_STYLE") or "studio").strip()
+
+          # Enrichissement narratif et gestion fine des details
+          detail_clauses = [
+              "sharp focus",
+              "natural lighting",
+              "clean textures",
+              "no text watermarks",
+              "coherent proportions",
+          ]
+          if lock_flag:
+              detail_clauses.extend([
+                  "preserve exact product geometry, logo, color and materials",
+                  "preserve exact face identity, skin tone and proportions of the subject",
+              ])
+          if mode == "image-to-image":
+              detail_clauses.append(f"denoising strength {denoise:.2f}, faithful to reference assets")
+
+          enriched_prompt = f"{prompt} | style: {style} | aspect: {aspect} | " + ", ".join(detail_clauses)
+
+          downloaded = []
+          for idx, item in enumerate(urls):
+              url = item.get("url") if isinstance(item, dict) else str(item)
+              if not url or not url.startswith(("https://", "http://")):
+                  continue
+              m = meta[idx] if idx < len(meta) and isinstance(meta[idx], dict) else {}
+              role = m.get("role") or ("product" if idx == 0 else "avatar" if idx == 1 else "reference")
+              orig_name = m.get("name") or url.split("/")[-1].split("?")[0] or f"ref_{idx}.png"
+              safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", orig_name)
+              dest = os.path.join("inputs_ref", f"{idx:02d}_{role}_{safe_name}")
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": "github-actions-image-gen"})
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      data = resp.read()
+                  with open(dest, "wb") as f:
+                      f.write(data)
+                  downloaded.append({"index": idx, "role": role, "path": dest, "bytes": len(data), "url": url})
+              except Exception as e:
+                  downloaded.append({"index": idx, "role": role, "error": str(e), "url": url})
+
+          manifest = {
+              "mode": mode,
+              "prompt": prompt,
+              "enriched_prompt": enriched_prompt,
+              "lock_product_and_avatar": lock_flag,
+              "denoising_strength": denoise,
+              "aspect_ratio": aspect,
+              "style_preset": style,
+              "requested_image_count": os.environ.get("INPUT_IMAGE_COUNT", "0"),
+              "requested_total_size_mb": os.environ.get("INPUT_TOTAL_SIZE_MB", "0"),
+              "downloaded_count": sum(1 for d in downloaded if "path" in d),
+              "sources": downloaded,
+          }
+          with open("work/manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          EOF
+
+      - name: Generer les images (API si presente, sinon rendu local de secours)
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import base64, io, json, os, textwrap
+          from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+
+          with open("work/manifest.json", "r", encoding="utf-8") as f:
+              manifest = json.load(f)
+
+          aspect_map = {
+              "1:1": (1024, 1024),
+              "4:5": (1024, 1280),
+              "9:16": (864, 1536),
+              "16:9": (1536, 864),
+          }
+          target_w, target_h = aspect_map.get(manifest["aspect_ratio"], (1024, 1024))
+
+          sources = [s for s in manifest["sources"] if "path" in s and os.path.exists(s["path"])]
+          mode = manifest["mode"]
+          prompt = manifest["enriched_prompt"]
+
+          hf_token = (os.environ.get("HF_TOKEN") or "").strip()
+          openai_key = (os.environ.get("OPENAI_API_KEY") or "").strip()
+
+          def call_openai_edit_or_generate():
+              if not openai_key:
+                  return None
+              import urllib.request
+              url = "https://api.openai.com/v1/images/generations"
+              size_str = "1024x1024"
+              if target_w > target_h:
+                  size_str = "1536x1024"
+              elif target_h > target_w:
+                  size_str = "1024x1536"
+              payload = json.dumps({
+                  "model": "gpt-image-1",
+                  "prompt": prompt[:4000],
+                  "size": size_str,
+                  "quality": "high",
+                  "n": 1,
+              }).encode("utf-8")
+              req = urllib.request.Request(
+                  url,
+                  data=payload,
+                  headers={
+                      "Authorization": f"Bearer {openai_key}",
+                      "Content-Type": "application/json",
+                  },
+                  method="POST",
+              )
+              with urllib.request.urlopen(req, timeout=120) as resp:
+                  res = json.loads(resp.read().decode("utf-8"))
+              b64 = res["data"][0]["b64_json"]
+              return Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
+
+          def call_hf_flux():
+              if not hf_token:
+                  return None
+              import urllib.request
+              url = "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell"
+              payload = json.dumps({"inputs": prompt[:1500]}).encode("utf-8")
+              req = urllib.request.Request(
+                  url,
+                  data=payload,
+                  headers={
+                      "Authorization": f"Bearer {hf_token}",
+                      "Content-Type": "application/json",
+                  },
+                  method="POST",
+              )
+              with urllib.request.urlopen(req, timeout=120) as resp:
+                  return Image.open(io.BytesIO(resp.read())).convert("RGB")
+
+          def build_fallback_composite(variant_idx=0):
+              # Fond degrade propre + composition des references (produit/avatar) sans casser les ratios
+              canvas = Image.new("RGB", (target_w, target_h), (20, 24, 33))
+              draw = ImageDraw.Draw(canvas)
+              for y in range(target_h):
+                  t = y / max(1, target_h - 1)
+                  r = int(20 + 28 * t)
+                  g = int(24 + 34 * t)
+                  b = int(34 + 48 * t)
+                  draw.line([(0, y), (target_w, y)], fill=(r, g, b))
+
+              if sources:
+                  cols = min(len(sources), 2)
+                  rows = (len(sources) + cols - 1) // cols
+                  pad = 36
+                  cell_w = (target_w - pad * (cols + 1)) // cols
+                  cell_h = (target_h - 220 - pad * (rows + 1)) // rows
+                  for i, s in enumerate(sources):
+                      try:
+                          im = Image.open(s["path"]).convert("RGB")
+                          fitted = ImageOps.contain(im, (max(64, cell_w), max(64, cell_h)))
+                          r_i, c_i = divmod(i, cols)
+                          x = pad + c_i * (cell_w + pad) + (cell_w - fitted.width) // 2
+                          y = 140 + r_i * (cell_h + pad) + (cell_h - fitted.height) // 2
+                          # Ombre douce
+                          shadow = Image.new("RGBA", (fitted.width + 24, fitted.height + 24), (0, 0, 0, 0))
+                          ImageDraw.Draw(shadow).rounded_rectangle(
+                              [12, 12, fitted.width + 12, fitted.height + 12], radius=18, fill=(0, 0, 0, 110)
+                          )
+                          shadow = shadow.filter(ImageFilter.GaussianBlur(10))
+                          canvas_rgba = canvas.convert("RGBA")
+                          canvas_rgba.alpha_composite(shadow, (x - 12, y - 12))
+                          canvas = canvas_rgba.convert("RGB")
+                          canvas.paste(fitted, (x, y))
+                      except Exception as e:
+                          print(f"WARN composite source {s['path']}: {e}")
+
+              draw = ImageDraw.Draw(canvas)
+              badge = f"{mode.upper()} | LOCK={'ON' if manifest['lock_product_and_avatar'] else 'OFF'} | V{variant_idx+1}"
+              draw.rounded_rectangle([36, 36, target_w - 36, 104], radius=16, fill=(36, 44, 62))
+              draw.text((58, 56), badge[:110], fill=(235, 242, 255))
+
+              wrapped = textwrap.fill(manifest["prompt"] or "Rendement narratif", width=72)
+              draw.rounded_rectangle([36, target_h - 140, target_w - 36, target_h - 36], radius=16, fill=(14, 17, 24))
+              draw.text((58, target_h - 120), wrapped[:260], fill=(210, 220, 238))
+              return canvas
+
+          generated_files = []
+          for v in range(2 if mode == "image-to-image" and manifest["lock_product_and_avatar"] else 1):
+              img = None
+              source_engine = "fallback-composite"
+              try:
+                  img = call_openai_edit_or_generate()
+                  if img is not None:
+                      source_engine = "openai-gpt-image-1"
+              except Exception as e:
+                  print(f"INFO OpenAI indisponible/ignore: {e}")
+
+              if img is None:
+                  try:
+                      img = call_hf_flux()
+                      if img is not None:
+                          source_engine = "hf-flux-1-schnell"
+                  except Exception as e:
+                      print(f"INFO HF indisponible/ignore: {e}")
+
+              if img is None:
+                  img = build_fallback_composite(v)
+
+              img = ImageOps.fit(img.convert("RGB"), (target_w, target_h), method=Image.Resampling.LANCZOS)
+              out_name = f"render_{mode}_v{v+1}_{source_engine}.png"
+              out_path = os.path.join("outputs", out_name)
+              img.save(out_path, format="PNG", optimize=True)
+              generated_files.append(out_path)
+              print(f"OK -> {out_path} ({source_engine})")
+
+          with open("work/manifest.json", "w", encoding="utf-8") as f:
+              manifest["generated_files"] = generated_files
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+          EOF
+
+      - name: Publier le dossier outputs en artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: generation-outputs
+          path: outputs/
+          if-no-files-found: ignore
